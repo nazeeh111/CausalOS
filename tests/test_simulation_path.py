@@ -104,3 +104,62 @@ def test_changed_history_budget_and_unrelated_seed_cannot_continue_or_export(fam
         key = "design" if family == "design" else "evidence_design"
         assert client.post("/api/report", json={key:candidate}).status_code == 422
     assert client.post(base + "/step", json={"state":first,"action_id":"measurement"}).status_code == 200
+
+
+def test_tail_odds_survive_residual_rounding():
+    p = np.full(4, .25)
+    means = np.repeat([0., 1e-12], 2)
+    # For unit variance, log likelihood ratio = x * delta - delta**2/2.
+    expected = 1 / (1 + math.exp(-1))
+    weights = design.posterior_update(p, means, [1.] * 4, 1e12)
+    assert sum(weights[2:]) == pytest.approx(expected, abs=1e-15)
+    assert design.posterior_update(p, [0, 0, 1, 1], [1] * 4, 1e16) == [0., 0., .5, .5]
+    batch = design._posterior(p, means, np.ones(4), [1e12, 0, -1e12])
+    np.testing.assert_allclose(batch[:, 2:].sum(axis=1), [expected, .5, 1 - expected], atol=1e-15, rtol=0)
+    assert design.posterior_update([.75, .25, 0, 0], [0, 0, 1, 1], [1] * 4, 1e16) == pytest.approx([.75, .25, 0, 0])
+
+
+def test_export_requires_the_counterfactual_from_the_current_path():
+    initial = client.get("/api/design").json()
+    first = client.post("/api/design/step", json={"state":initial, "action_id":"a-low"}).json()
+    current = client.post("/api/design/step", json={"state":first, "action_id":"a-high"}).json()
+    request = {"observed":{"A":.4,"Y":-.2,"B":0,"Z":0}, "target":"A", "value":1}
+    def compare(state):
+        response = client.post("/api/counterfactual", json={**request,"state":state})
+        assert response.status_code == 200
+        return response.json()
+    old, fresh = compare(initial), compare(current)
+    assert old["posterior_mean_Y"] != fresh["posterior_mean_Y"]
+    changed = deepcopy(fresh)
+    changed["models"][0]["predicted"]["Y"] += 1
+    for fmt in ("json","html"):
+        for invalid in (old, changed, {}, {**fresh,"posterior_mean_Y":True}):
+            rejected = client.post("/api/report?format=" + fmt,
+                                   json={"design":current,"counterfactual":invalid})
+            assert rejected.status_code == 422
+        assert client.post("/api/report?format=" + fmt, json={"counterfactual":fresh}).status_code == 422
+        accepted = client.post("/api/report?format=" + fmt,
+                               json={"design":current,"counterfactual":fresh})
+        assert accepted.status_code == 200
+        if fmt == "json":
+            assert accepted.json()["counterfactual"] == fresh
+    fake = {**current, "posterior":initial["posterior"]}
+    assert client.post("/api/counterfactual", json={**request,"state":fake}).status_code == 422
+
+
+@pytest.mark.parametrize("scenario", ["nominal","weak_confounding","unseen_negative"])
+def test_challenge_reports_require_their_family_and_valid_environment(scenario):
+    state = client.post("/api/evidence/reset", json={"scenario":scenario}).json()
+    state = client.post("/api/evidence/step", json={"scenario":scenario,"state":state,"action_id":"a-low"}).json()
+    nominal = client.get("/api/design").json()
+    def export(candidate, environment):
+        return client.post("/api/report?format=json", json={"evidence_design":candidate,
+                           "reproducibility":{"validity_design":{"environment":environment}}})
+    accepted = export(state,scenario)
+    assert accepted.status_code == 200
+    assert len(accepted.json()["validity_experiment"]["posterior"]) == 8
+    for invalid in (None, "", "fork", 0):
+        assert export(state,invalid).status_code == 422
+        assert export(nominal,invalid).status_code == 422
+    assert export(nominal,scenario).status_code == 422
+    assert client.post("/api/report", json={"design":state}).status_code == 422

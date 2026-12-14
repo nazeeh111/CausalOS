@@ -184,6 +184,10 @@ Read the [technical research report](docs/research.md), [analysis methods](docs/
 - The current analysis engine supports complete numeric inputs and a binary 0/1 treatment. Individual counterfactuals for uploaded data, arbitrary latent-variable identification and production multi-user hosting are outside this release.
 - In an intentionally false-assumption stress test, an omitted common cause defeated the observational gate in 12/12 cases. Software cannot verify untestable scientific assumptions. The historical NSW case has 445 actual observations; IHDP validation uses one outcome replication and dependent row splits, so broad calibration is not established.
 
+An exported counterfactual must match the current four-model experiment. After changing a measurement or rewinding, choose **Compare model predictions** again. For API use, pass the same seed to `/api/counterfactual` and the simulation when it differs from 42. Reports independently recompute each model prediction, weight and posterior mean before export. Eight-model validity studies have a separate environment and cannot supply the nominal comparison.
+
+For extreme numerical controls, the Python helper switches to exact rational differences of the input floating-point Gaussian residual scores when the closest supported model is more than 32 standard deviations away. It then applies the prior and scale terms and normalizes in floating point. An observation with no finite supported score raises a numerical-range error. The public recorded adapter refuses those far-tail inputs. This numerical switch makes no scientific claim about observations outside the supplied simulations.
+
 The separately labeled structural-model counterfactual tool holds inferred disturbances fixed inside each supplied demo SCM. Competing models can disagree; this does not identify a real person's counterfactual outcome.
 
 ## License

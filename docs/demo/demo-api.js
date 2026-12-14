@@ -27,7 +27,9 @@
   function posterior(p, means, scales, observation) {
     const scores=p.map((v,i)=>v>0?-.5*((observation-means[i])/scales[i])**2:-Infinity);
     const shift=Math.max(...scores);
-    if(!Number.isFinite(shift))throw Error('Observation exceeds the supported numerical range.');
+    // The recorded replay stays in the ordinary likelihood range. Far-tail
+    // observations need the exact residual comparison in the Python engine.
+    if(!Number.isFinite(shift)||shift < -.5*32**2)throw Error('Observation exceeds the supported replay range. Use the Python engine.');
     const logits=p.map((v,i)=>scores[i]-shift+Math.log(v)-Math.log(scales[i]));
     const max=Math.max(...logits), terms=logits.map(v=>Math.exp(v-max)),total=sum(terms);
     return terms.map(v=>v/total);
@@ -109,6 +111,9 @@
   // observation has no authority over a subsequent experiment or report.
   function restore(input, fixtures, banks, evidence=false, scenario, rewind=false) {
     if(!Array.isArray(input?.history) || input.history.length>24)throw Error('Invalid experiment history.');
+    if(evidence && (!Object.hasOwn(fixtures.evidence,scenario) || typeof scenario!=='string' ||
+       input.evidence_schema_version!==1 || input.scenario!=='validity-study'))throw Error('Expected the eight-model challenge and a recorded environment.');
+    if(!evidence && !Object.hasOwn(fixtures.design,input.scenario))throw Error('Expected a nominal experiment.');
     let current=clone(evidence?fixtures.evidence[scenario]:fixtures.design[input.scenario]);
     let previous;
     for(const row of input.history){
@@ -121,13 +126,16 @@
   }
   function counterfactual(body){
     const {state,observed,target,value}=body;
-    if(state?.posterior?.length!==4||!['A','Y','B','Z'].includes(target)||!Object.values(observed).every(Number.isFinite)||!Number.isFinite(value))throw Error('Use the supplied four-model structural scenario and finite numerical values.');
+    if(state?.posterior?.length!==4||!['A','Y','B','Z'].includes(target)||Object.keys(observed).sort().join(',')!=='A,B,Y,Z'||
+       !Object.values(observed).every(Number.isFinite)||!Number.isFinite(value))throw Error('Use the supplied four-model structural scenario and finite numerical values.');
     const models=state.hypotheses.map((model,i)=>{
       const result={...observed,[target]:value};
       for(const[source,child]of model.edges){if(source===target)result[child]+=((source==='A'&&child==='Y'||source==='Y'&&child==='A')?state.rho:.8)*(value-observed[source]);}
       return {hypothesis:model.id,label:model.label,probability:state.posterior[i],predicted:result,change_in_Y:result.Y-observed.Y};
     });
-    return {evidence_status:'structural-model-conditional counterfactual',observed,intervention:{target,value},models,posterior_mean_Y:sum(models.map(m=>m.probability*m.predicted.Y)),limitations:['Hypothetical unit within the stated linear Gaussian SCMs. No real participant outcome is predicted.','Each model infers exogenous noise from all four observed variables, then holds that noise fixed.','Competing graphs imply different counterfactuals. Their posterior average does not identify an individual causal outcome.','This comparison is unavailable for uploaded datasets without a fully specified structural model.']};
+    const mean=sum(models.map(m=>m.probability*m.predicted.Y));
+    if(!Number.isFinite(mean)||models.some(m=>!Number.isFinite(m.change_in_Y)||!Object.values(m.predicted).every(Number.isFinite)))throw Error('Counterfactual exceeds the numerical range.');
+    return {evidence_status:'structural-model-conditional counterfactual',observed,intervention:{target,value},models,posterior_mean_Y:mean,limitations:['Hypothetical unit within the stated linear Gaussian SCMs. No real participant outcome is predicted.','Each model infers exogenous noise from all four observed variables, then holds that noise fixed.','Competing graphs imply different counterfactuals. Their posterior average does not identify an individual causal outcome.','This comparison is unavailable for uploaded datasets without a fully specified structural model.']};
   }
   const htmlEscape=value=>String(value).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   window.fetch=async(input,options={})=>{
@@ -155,26 +163,39 @@
       if(path==='/api/design/rewind')return json(restore(body.state,fixtures,banks,false,undefined,true));
       if(path==='/api/evidence')return json(fixtures.evidence.nominal);
       if(path==='/api/evidence/reset'){
-        const state=fixtures.evidence[body.scenario||'weak_confounding'];if(!state)throw Error('Unknown evaluator scenario.');return json(state);
+        const {scenario='weak_confounding'}=body;
+        if(typeof scenario!=='string'||!Object.hasOwn(fixtures.evidence,scenario))throw Error('Unknown evaluator scenario.');
+        return json(fixtures.evidence[scenario]);
       }
       if(path==='/api/evidence/step'){
-        const scenario=body.scenario||'weak_confounding';
+        const {scenario='weak_confounding'}=body;
         return json(step(restore(body.state,fixtures,banks,true,scenario),body.action_id,fixtures,banks,true,scenario));
       }
-      if(path==='/api/counterfactual')return json(counterfactual(body));
+      if(path==='/api/counterfactual')return json(counterfactual({...body,state:restore(body.state,fixtures,banks)}));
       if(path==='/api/benchmarks')return json(fixtures.benchmarks);
       if(path==='/api/report'){
-        if(body.design){
-          const config=body.reproducibility?.nominal_design;
-          if(config && ((config.seed??42)!==42 || (config.initial_budget??12)!==12 ||
-             (config.scenario??body.design.scenario)!==body.design.scenario))throw Error('Recorded experiment settings differ.');
-          restore(body.design,fixtures,banks);
+        const settings=body.reproducibility??{};
+        if(typeof settings!=='object'||Array.isArray(settings))throw Error('Invalid experiment settings.');
+        if(body.design!=null){
+          const {nominal_design:config={}}=settings;
+          const {seed=42,initial_budget=12,scenario=body.design.scenario}=config;
+          if(typeof config!=='object'||Array.isArray(config)||seed!==42||initial_budget!==12||
+             scenario!==body.design.scenario)throw Error('Recorded experiment settings differ.');
+          body.design=restore(body.design,fixtures,banks);
         }
-        if(body.evidence_design){
-          const config=body.reproducibility?.validity_design;
-          if(config && ((config.seed??42)!==42 || (config.contamination_prior??.05)!==.05 ||
-             (config.decision_weight??.5)!==.5))throw Error('Recorded challenge settings differ.');
-          restore(body.evidence_design,fixtures,banks,true,config?.environment||'weak_confounding');
+        if(body.counterfactual!=null){
+          const saved=body.counterfactual;
+          const replayed=counterfactual({state:body.design,observed:saved.observed,
+            target:saved.intervention?.target,value:saved.intervention?.value});
+          if(canonical(saved)!==canonical(replayed))throw Error('Counterfactual differs from this experiment. Compare model predictions again.');
+          body.counterfactual=replayed;
+        }
+        if(body.evidence_design!=null){
+          const {validity_design:config={}}=settings;
+          const {seed=42,contamination_prior=.05,decision_weight=.5,environment='weak_confounding'}=config;
+          if(typeof config!=='object'||Array.isArray(config)||seed!==42||contamination_prior!==.05||
+             decision_weight!==.5)throw Error('Recorded challenge settings differ.');
+          body.evidence_design=restore(body.evidence_design,fixtures,banks,true,environment);
         }
         if(body.run!=null)return json({detail:'Analysis-run files require the local Python application. Public replay reports contain recorded examples only.'},422);
         const entry=Object.values(fixtures.examples).find(e=>canonical(e.data)===canonical(body.data)&&canonical(e.question)===canonical(body.question));

@@ -14,7 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from causalos import __version__, datasets, design, profiling
-from causalos.report import build_report, clean, render_html
+from causalos.report import build_report, clean, render_html, same_record
 from causalos.runs import MAX_RUN_BYTES, AnalysisRun, canonical, create_run, replay_run
 
 ROOT = Path(__file__).resolve().parent
@@ -127,8 +127,8 @@ class ReportRequest(BaseModel):
     reproducibility: dict | None = None
 
 
-class CounterfactualRequest(BaseModel):
-    state: dict[str, Any]
+class CounterfactualRequest(SimulationRequest):
+    model_config = ConfigDict(strict=True, allow_inf_nan=False)
     observed: dict[str, float]
     target: str
     value: float
@@ -147,7 +147,7 @@ class EvidenceStepRequest(EvidenceRequest):
 def safe(call, *args, **kwargs):
     try:
         return clean(call(*args, **kwargs))
-    except (ValueError, KeyError, TypeError) as exc:
+    except (ValueError, KeyError, TypeError, OverflowError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
@@ -265,25 +265,19 @@ def reset_design(body: DesignRequest):
     return with_recommendations(safe(design.initial_state, seed=body.seed, scenario=body.scenario, budget=body.budget))
 
 
-def _same_record(expected, submitted):
-    # Browsers serialize 12.0 as 12. A boolean is not a budget or probability.
-    if isinstance(expected, dict):
-        return (isinstance(submitted, dict) and expected.keys() == submitted.keys()
-                and all(_same_record(v, submitted[k]) for k, v in expected.items()))
-    if isinstance(expected, list):
-        return (isinstance(submitted, list) and len(expected) == len(submitted)
-                and all(_same_record(a, b) for a, b in zip(expected, submitted)))
-    return isinstance(expected, bool) == isinstance(submitted, bool) and expected == submitted
+_NOMINAL = object()
 
 
-def _restore(state, seed=42, *, environment=None, rewind=False):
+def _restore(state, seed=42, *, environment=_NOMINAL, rewind=False):
     """Recompute a submitted simulator path from its actions before reuse."""
     history = state.get("history")
     if not isinstance(history, list) or len(history) > 100 or len(json.dumps(state)) > 250000:
         raise ValueError("Invalid or oversized experiment history. Reset the simulation.")
     if not isinstance(seed, int) or isinstance(seed, bool) or not 0 <= seed < 2**32:
         raise ValueError("Invalid simulation seed.")
-    if environment is None:
+    if environment is _NOMINAL:
+        if state.get("scenario") == "validity-study":
+            raise ValueError("A challenge state cannot be used as a nominal design.")
         budget = state.get("budget_total")
         if type(budget) not in (float, int):
             raise ValueError("Invalid simulation budget.")
@@ -292,6 +286,8 @@ def _restore(state, seed=42, *, environment=None, rewind=False):
         evaluator = design.Simulator(seed, current["scenario"])
     else:
         from causalos import evidence_design
+        if state.get("scenario") != "validity-study" or state.get("evidence_schema_version") != 1:
+            raise ValueError("Expected the eight-model challenge state.")
         current = evidence_design.initial_state(seed, environment, contamination_prior=0.05)
         engine = evidence_design
         evaluator = evidence_design.Simulator(seed, environment)
@@ -302,10 +298,10 @@ def _restore(state, seed=42, *, environment=None, rewind=False):
         action = row["action_id"]
         previous = current
         current = engine.update(current, action, evaluator.observe(current, action))
-    expected = with_recommendations(current) if environment is None else evidence_recommendations(current)
+    expected = with_recommendations(current) if environment is _NOMINAL else evidence_recommendations(current)
     if "recommendations" not in state:
         expected.pop("recommendations")
-    if not _same_record(expected, state):
+    if not same_record(expected, state):
         raise ValueError("Experiment differs from the seeded replay. Check the scenario and seed, or reset.")
     if rewind and previous is None:
         raise ValueError("There is no experiment to rewind.")
@@ -339,7 +335,8 @@ def benchmarks():
 @app.post("/api/counterfactual")
 def counterfactual(body: CounterfactualRequest):
     from causalos.counterfactual import compare
-    return safe(compare, body.state, body.observed, body.target, body.value)
+    state = safe(_restore, body.state, 42 if body.seed is None else body.seed)
+    return safe(compare, state, body.observed, body.target, body.value)
 
 
 def evidence_recommendations(state: dict) -> dict:

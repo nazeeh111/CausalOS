@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from decimal import Decimal
+from fractions import Fraction
 from functools import lru_cache
 import math
 from typing import Any
@@ -42,17 +43,36 @@ def _quadrature(order: int) -> tuple[np.ndarray, np.ndarray]:
     return np.sqrt(2) * x, w / np.sqrt(np.pi)
 
 
-def _posterior(p: np.ndarray, mu: np.ndarray, sd: np.ndarray, observation) -> np.ndarray:
-    """Normalize one observation or a batch across the final hypothesis axis.
+def _tail_scores(p, mu, sd, observation):
+    """Subtract before rounding when every supported prediction is in the far tail."""
+    # Exact ratios of the input floats preserve small mean differences even
+    # when x - mu rounds to x for two models. Only log-score differences need
+    # to fit in a float. Leave unsupported hypotheses at negative infinity.
+    x = Fraction(float(observation))
+    values = {i: -((x - Fraction(float(mu[i]))) / Fraction(float(sd[i]))) ** 2 / 2
+              for i in np.flatnonzero(p > 0)}
+    best = max(values.values())
+    scores = np.full(len(p), -np.inf)
+    for i, value in values.items():
+        if best - value <= np.finfo(float).max:
+            scores[i] = float(value - best)
+    return scores
 
-    Shift the squared residuals before adding log-priors. This preserves
-    unequal prior odds even when two hypotheses share a huge negative score.
-    An excluded hypothesis cannot become possible by rounding its weight up.
-    """
+
+def _posterior(p: np.ndarray, mu: np.ndarray, sd: np.ndarray, observation) -> np.ndarray:
+    """Normalize one observation or a batch across the final hypothesis axis."""
+    observed = np.asarray(observation, dtype=float)
     with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
-        scores = -0.5 * np.square((np.asarray(observation)[..., None] - mu) / sd)
+        scores = -0.5 * np.square((observed[..., None] - mu) / sd)
         scores = np.where(p > 0, scores, -np.inf)
-        scores -= scores.max(axis=-1, keepdims=True)
+        best = scores.max(axis=-1, keepdims=True)
+        if not np.isfinite(best).all():
+            raise ValueError("Predictive likelihoods exceed the numerical range.")
+        scores -= best
+        # Ordinary quadrature and simulations stay vectorized. Beyond 32
+        # standard deviations, compare the exact residuals before rounding.
+        for index in np.flatnonzero(best < -0.5 * 32**2):
+            scores.reshape(-1, len(p))[index] = _tail_scores(p, mu, sd, observed.flat[index])
         result = softmax(scores + np.log(p) - np.log(sd), axis=-1)
     if not np.isfinite(result).all():
         raise ValueError("Predictive likelihoods exceed the numerical range.")
