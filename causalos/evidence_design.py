@@ -14,7 +14,6 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from scipy.special import logsumexp
 
 from . import design
 
@@ -46,8 +45,7 @@ def _loss(p: np.ndarray) -> float:
 
 
 def _posterior(p: np.ndarray, means: np.ndarray, scales: np.ndarray, observation: float) -> np.ndarray:
-    logits = np.log(np.maximum(p, 1e-300)) - np.log(scales) - 0.5 * ((observation - means) / scales) ** 2
-    return np.exp(logits - logsumexp(logits))
+    return design._posterior(p, means, scales, observation)
 
 
 def _actions(rho: float) -> list[dict]:
@@ -80,12 +78,7 @@ def _utilities(p: np.ndarray, action: dict) -> dict:
     nodes, weights = design._quadrature(21)
     obs = (mu[:, None] + sd[:, None] * nodes[None, :]).ravel()
     w = (p[:, None] * weights[None, :]).ravel()
-    logits = (
-        np.log(np.maximum(p, 1e-300))[None, :]
-        - np.log(sd)[None, :]
-        - 0.5 * ((obs[:, None] - mu[None, :]) / sd[None, :]) ** 2
-    )
-    post = np.exp(logits - logsumexp(logits, axis=1, keepdims=True))
+    post = design._posterior(p, mu, sd, obs)
     classes = np.column_stack((post[:, :2].sum(1), post[:, 2:4].sum(1), post[:, 4:].sum(1)))
     h = -np.sum(post * np.log(np.maximum(post, 1e-300)), 1)
     hc = -np.sum(classes * np.log(np.maximum(classes, 1e-300)), 1)
@@ -164,6 +157,7 @@ def initial_state(
     if not 0 < contamination_prior < 0.5:
         raise ValueError("Contamination prior must be between zero and one half.")
     state = design.initial_state(seed=seed, budget=budget)
+    state.pop("prior_sensitivity")  # This is an eight-model family with a different prior.
     state["scenario"] = "validity-study"
     state["evidence_schema_version"] = 1
     state["nodes"] = ["A", "Y", "B", "Z", "U"]
@@ -213,7 +207,7 @@ def recommend(
     nominal_scores = {a["id"]: a for a in nominal["candidates"]}
     ranked = []
     for action in state["candidates"]:
-        if action["cost"] > state["budget_remaining"] + 1e-9:
+        if action["cost"] > state["budget_remaining"]:
             continue
         a = deepcopy(action)
         if policy in ("nominal_query_eig", "nominal_query_eig_guard"):
@@ -246,7 +240,7 @@ def recommend(
 def update(state: dict, action_id: str, observation: float, guard: bool = True) -> dict:
     _validate(state)
     action = next((a for a in _actions(state["rho"]) if a["id"] == action_id), None)
-    if action is None or action["cost"] > state["budget_remaining"] + 1e-9:
+    if action is None or action["cost"] > state["budget_remaining"]:
         raise ValueError("Unknown or unaffordable experiment.")
     if not math.isfinite(observation):
         raise ValueError("Experimental observation must be finite.")
@@ -258,8 +252,7 @@ def update(state: dict, action_id: str, observation: float, guard: bool = True) 
         observation,
     )
     result["posterior"] = p.tolist()
-    result["spent"] += action["cost"]
-    result["budget_remaining"] = max(0.0, state["budget_total"] - result["spent"])
+    design._charge(result, action["cost"])
     result = _decorate(result, guard)
     result["history"].append(
         {

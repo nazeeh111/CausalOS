@@ -38,6 +38,19 @@ causalos serve
 
 Open [localhost:8000](http://127.0.0.1:8000). On Windows activate with `.venv\Scripts\activate`. The server binds to your own computer by default. Uploads are processed in memory; this release has no hosted data service or accounts.
 
+## Branch a simulation
+
+In the **Experiment lab**, select **Intervene on A** and run the probe. With the recorded seed 42 its simulated observation changes the equal-prior probability of A → Y from 50% to 37.3%. Run the **Nuisance-graph probe**. It spends 0.8 units but leaves that probability unchanged because B–Z is independent of the query.
+
+Choose **Rewind one experiment**, then **Reverse-direction probe**. The earlier A observation stays fixed. The two possible paths now cost 2.8 or 4.2 units respectively. Reproduce either path without a browser.
+
+```sh
+causalos replay --seed 42 --actions a-low b-probe --out nuisance.json
+causalos replay --seed 42 --actions a-low y-probe --out reverse.json
+```
+
+Read `history`, `spent` and `prior_sensitivity`. The latter compares three starting probabilities for A → Y on exactly the same observations. It keeps the B–Z direction prior fixed. The experiment policy and claim continue to use the 50% prior. This calculation does not refit a real dataset or simulate an alternative policy. [See the derivation and replay checks](docs/foundations.md#checking-the-same-observations-under-different-priors).
+
 ## A complete evidence workflow
 
 1. Select a reproducible synthetic or real example, or import a CSV. Inspect missingness, duplicates, distributions, correlations and SQL cohorts.
@@ -55,8 +68,7 @@ Open [localhost:8000](http://127.0.0.1:8000). On Windows activate with `.venv\Sc
 
 `causalos analyze` now returns a versioned analysis-run bundle. One immutable
 record contains the question, assumptions, requested or default seed, input digest,
-numerical source/runtime identity, estimates and any refusal. The original causal
-engine and scientific limitations are unchanged. Raw rows are omitted by default:
+numerical source/runtime identity, estimates and any refusal. The observational estimation engine and its scientific limits are unchanged. Raw rows are omitted by default:
 
 ```sh
 causalos analyze data.csv --question question.json --out run.json --report evidence.html

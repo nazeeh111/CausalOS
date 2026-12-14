@@ -99,10 +99,13 @@ class DesignRequest(BaseModel):
     budget: float = Field(default=12, ge=0.1, le=100)
 
 
-class StepRequest(BaseModel):
+class SimulationRequest(BaseModel):
     state: dict[str, Any]
-    action_id: str = Field(max_length=80)
     seed: int | None = Field(default=None, ge=0, le=2**32 - 1)
+
+
+class StepRequest(SimulationRequest):
+    action_id: str = Field(max_length=80)
 
 
 class ReportRequest(BaseModel):
@@ -262,11 +265,66 @@ def reset_design(body: DesignRequest):
     return with_recommendations(safe(design.initial_state, seed=body.seed, scenario=body.scenario, budget=body.budget))
 
 
+def _same_record(expected, submitted):
+    # Browsers serialize 12.0 as 12. A boolean is not a budget or probability.
+    if isinstance(expected, dict):
+        return (isinstance(submitted, dict) and expected.keys() == submitted.keys()
+                and all(_same_record(v, submitted[k]) for k, v in expected.items()))
+    if isinstance(expected, list):
+        return (isinstance(submitted, list) and len(expected) == len(submitted)
+                and all(_same_record(a, b) for a, b in zip(expected, submitted)))
+    return isinstance(expected, bool) == isinstance(submitted, bool) and expected == submitted
+
+
+def _restore(state, seed=42, *, environment=None, rewind=False):
+    """Recompute a submitted simulator path from its actions before reuse."""
+    history = state.get("history")
+    if not isinstance(history, list) or len(history) > 100 or len(json.dumps(state)) > 250000:
+        raise ValueError("Invalid or oversized experiment history. Reset the simulation.")
+    if not isinstance(seed, int) or isinstance(seed, bool) or not 0 <= seed < 2**32:
+        raise ValueError("Invalid simulation seed.")
+    if environment is None:
+        budget = state.get("budget_total")
+        if type(budget) not in (float, int):
+            raise ValueError("Invalid simulation budget.")
+        current = design.initial_state(seed, state.get("scenario"), budget)
+        engine = design
+        evaluator = design.Simulator(seed, current["scenario"])
+    else:
+        from causalos import evidence_design
+        current = evidence_design.initial_state(seed, environment, contamination_prior=0.05)
+        engine = evidence_design
+        evaluator = evidence_design.Simulator(seed, environment)
+    previous = None
+    for row in history:
+        if not isinstance(row, dict) or not isinstance(row.get("action_id"), str):
+            raise ValueError("Invalid recorded action.")
+        action = row["action_id"]
+        previous = current
+        current = engine.update(current, action, evaluator.observe(current, action))
+    expected = with_recommendations(current) if environment is None else evidence_recommendations(current)
+    if "recommendations" not in state:
+        expected.pop("recommendations")
+    if not _same_record(expected, state):
+        raise ValueError("Experiment differs from the seeded replay. Check the scenario and seed, or reset.")
+    if rewind and previous is None:
+        raise ValueError("There is no experiment to rewind.")
+    return previous if rewind else current
+
+
+@app.post("/api/design/rewind")
+def rewind_design(body: SimulationRequest):
+    seed = 42 if body.seed is None else body.seed
+    return with_recommendations(safe(_restore, body.state, seed, rewind=True))
+
+
 @app.post("/api/design/step")
 def step_design(body: StepRequest):
-    if len(json.dumps(body.state)) > 200000 or len(body.state.get("history", [])) > 100:
-        raise HTTPException(422, "Experiment state is too large; reset the simulation.")
-    return with_recommendations(safe(design.step, body.state, body.action_id, seed=body.seed))
+    seed = 42 if body.seed is None else body.seed
+    state = safe(_restore, body.state, seed)
+    if len(state["history"]) >= 100:
+        raise HTTPException(422, "Experiment history is full. Reset the simulation.")
+    return with_recommendations(safe(design.step, state, body.action_id, seed=seed))
 
 
 @app.get("/api/benchmarks")
@@ -307,9 +365,8 @@ def reset_evidence(body: EvidenceRequest):
 @app.post('/api/evidence/step')
 def step_evidence(body: EvidenceStepRequest):
     from causalos import evidence_design
-    if len(json.dumps(body.state)) > 250000 or len(body.state.get('history', [])) > 100:
-        raise HTTPException(422, 'Evidence state is too large; reset the simulation.')
-    return evidence_recommendations(safe(evidence_design.step, body.state, body.action_id,
+    state = safe(_restore, body.state, body.seed, environment=body.scenario)
+    return evidence_recommendations(safe(evidence_design.step, state, body.action_id,
                                          seed=body.seed, scenario=body.scenario))
 
 
@@ -319,6 +376,22 @@ def report(body: ReportRequest, format: str = "html"):
     if body.data is not None:
         data = body.data
     run = safe(AnalysisRun.open, body.run) if body.run is not None else None
+    settings = body.reproducibility or {}
+    if body.design is not None:
+        nominal = settings.get("nominal_design", {})
+        if not isinstance(nominal, dict):
+            raise HTTPException(422, "Invalid experiment settings.")
+        if (nominal.get("scenario", body.design.get("scenario")) != body.design.get("scenario")
+                or nominal.get("initial_budget", body.design.get("budget_total")) != body.design.get("budget_total")):
+            raise HTTPException(422, "Reported experiment settings differ from the simulation.")
+        safe(_restore, body.design, nominal.get("seed", 42))
+    if body.evidence_design is not None:
+        config = settings.get("validity_design", {})
+        if (not isinstance(config, dict) or config.get("contamination_prior", 0.05) != 0.05
+                or config.get("decision_weight", 0.5) != 0.5):
+            raise HTTPException(422, "Invalid challenge settings.")
+        safe(_restore, body.evidence_design, config.get("seed", 42),
+             environment=config.get("environment", "weak_confounding"))
     result = safe(build_report, data=data, question=body.question, analysis=body.analysis,
                           run=run, run_verification=verification(run) if run is not None else "unverified_saved_result",
                           design=body.design, profile=body.profile, metadata=body.metadata,

@@ -26,6 +26,24 @@ jobs:
       - run: causalos example confounded --out artifacts/example
       - run: causalos analyze artifacts/example/data.csv --question artifacts/example/question.json --out artifacts/analysis.json --report artifacts/report.html
       - run: causalos replay --steps 3 --out artifacts/replay.json
+      - name: Exercise recorded and freshly simulated experiment branches
+        if: matrix.python == '3.12'
+        run: |
+          npm install --prefix "$RUNNER_TEMP/browser" --no-save --ignore-scripts playwright-core@1.65.0 axe-core@4.12.1
+          python -m http.server 8770 --directory docs/demo --bind 127.0.0.1 &
+          static=$!
+          python -m uvicorn causalos.api:app --host 127.0.0.1 --port 8769 &
+          server=$!
+          trap 'kill "$static" "$server"' EXIT
+          curl -fsS --retry 6 --retry-connrefused http://127.0.0.1:8769/api/health -o /dev/null
+          NODE_PATH="$RUNNER_TEMP/browser/node_modules" node tests/experiment.browser.cjs
+      - name: Save branch and prior comparison screens
+        if: always() && matrix.python == '3.12'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: causalos-rewind
+          path: artifacts/screens/*.png
+          retention-days: 7
       - run: python -m build
       - uses: actions/upload-artifact@v4
         with:

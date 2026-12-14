@@ -25,7 +25,10 @@
   const classes = (p,evidence) => evidence?[sum(p.slice(0,2)),sum(p.slice(2,4)),sum(p.slice(4))]:[sum(p.slice(0,2)),sum(p.slice(2))];
   const risk = (p,evidence) => evidence?Math.min(.10,1-Math.max(...classes(p,true))):Math.min(...classes(p,false));
   function posterior(p, means, scales, observation) {
-    const logits=p.map((v,i)=>Math.log(Math.max(v,1e-300))-Math.log(scales[i])-.5*((observation-means[i])/scales[i])**2);
+    const scores=p.map((v,i)=>v>0?-.5*((observation-means[i])/scales[i])**2:-Infinity);
+    const shift=Math.max(...scores);
+    if(!Number.isFinite(shift))throw Error('Observation exceeds the supported numerical range.');
+    const logits=p.map((v,i)=>scores[i]-shift+Math.log(v)-Math.log(scales[i]));
     const max=Math.max(...logits), terms=logits.map(v=>Math.exp(v-max)),total=sum(terms);
     return terms.map(v=>v/total);
   }
@@ -43,7 +46,7 @@
   }
   function recommend(state, fixtures, evidence) {
     const params=fixtures.design_parameters;
-    const ranked=state.candidates.filter(a=>a.cost<=state.budget_remaining+1e-9).map(a=>{
+    const ranked=state.candidates.filter(a=>a.cost<=state.budget_remaining).map(a=>{
       const action=clone(a);
       action.score=evidence?(.5*action.expected_decision_gain/.10+.5*action.expected_query_information_gain/Math.log(3))/action.cost:(params.decision_weight*2*action.expected_decision_gain+params.query_weight*action.expected_query_information_gain/Math.log(2)+params.graph_weight*action.expected_information_gain/Math.log(4))/action.cost**params.cost_power;
       action.affordable=true;return action;
@@ -67,6 +70,10 @@
       state.claim=Math.max(nq,1-nq)<.95||state.model_conflict?'abstain':nq>.5?'positive effect':'zero effect';
     }else{
       const forward=sum(p.slice(0,2));state.query_probability=forward;state.effect_mean=forward*state.rho;
+      const reverse=sum(p.slice(2));
+      state.prior_sensitivity=[.1,.5,.9].map(prior=>({
+        prior, posterior:prior*forward/(prior*forward+(1-prior)*reverse),
+      }));
       state.effect_interval=[1-forward>=.025?0:state.rho,forward>=.025?state.rho:0];
       state.confidence=Math.max(forward,1-forward);state.decision=forward>.5?'intervene':'do not intervene';
       state.claim=state.model_conflict||state.confidence<.95?'abstain':forward>.5?'positive effect':'zero effect';
@@ -82,7 +89,7 @@
     if(!base||Math.abs(base.rho-state.rho)>1e-12)throw Error('This public replay supports only its recorded seed and structural family. Reset the experiment.');
     // Reconstruct predictive parameters from canonical public state, ignoring edits.
     const action=clone(base.candidates.find(a=>a.id===actionId));
-    if(!action||action.cost>state.budget_remaining+1e-9)throw Error('Unknown or unaffordable experiment.');
+    if(!action||action.cost>state.budget_remaining)throw Error('Unknown or unaffordable experiment.');
     const repeat=state.history.filter(h=>h.action_id===actionId).length;
     // Evaluator access occurs after action selection, outside utility/recommend.
     const observation=banks[evidence?'evidence':'design'][evidence?scenario:state.scenario]?.[actionId]?.[repeat];
@@ -91,11 +98,26 @@
     let conflict=false;
     if(!evidence){conflict=p.every((v,i)=>v<=.001||Math.abs((observation-action.mean_predictions[i])/action.standard_errors[i])>3.5);state.model_conflict=state.model_conflict||conflict;if(conflict&&!state.warnings.includes('Predictive conflict: observation is inconsistent with every currently plausible candidate; causal claims withheld.'))state.warnings.push('Predictive conflict: observation is inconsistent with every currently plausible candidate; causal claims withheld.');}
     state.posterior=posterior(p,action.mean_predictions,action.standard_errors,observation);
-    state.spent+=action.cost;state.budget_remaining=Math.max(0,state.budget_total-state.spent);
+    state.spent=Math.round((state.spent+action.cost)*10)/10;
+    state.budget_remaining=Math.round((state.budget_total-state.spent)*10)/10;
     state.candidates=clone(base.candidates);
     decorate(state,fixtures,evidence);
     state.history.push({round:state.history.length+1,action_id:actionId,label:action.label,observation,readout:action.readout,posterior:state.posterior.slice(),entropy:state.entropy,effect_mean:state.effect_mean,confidence:state.confidence,cost:action.cost,cumulative_cost:state.spent,...(evidence?{shadow_probability:state.shadow_probability}:{model_conflict:conflict})});
     return state;
+  }
+  // Replay from the evaluator bank. A submitted budget, posterior or
+  // observation has no authority over a subsequent experiment or report.
+  function restore(input, fixtures, banks, evidence=false, scenario, rewind=false) {
+    if(!Array.isArray(input?.history) || input.history.length>24)throw Error('Invalid experiment history.');
+    let current=clone(evidence?fixtures.evidence[scenario]:fixtures.design[input.scenario]);
+    let previous;
+    for(const row of input.history){
+      previous=current;
+      current=step(current,row.action_id,fixtures,banks,evidence,scenario);
+    }
+    if(canonical(input)!==canonical(current))throw Error('The experiment differs from its recorded replay. Reset it to continue.');
+    if(rewind && !previous)throw Error('There is no experiment to rewind.');
+    return rewind?previous:current;
   }
   function counterfactual(body){
     const {state,observed,target,value}=body;
@@ -129,15 +151,31 @@
         if(body.budget!==undefined&&body.budget!==12)throw Error('Public replay has a recorded budget of 12 units. Run locally for custom budgets.');
         const state=fixtures.design[body.scenario||'fork'];if(!state)throw Error('Unknown recorded scenario.');return json(state);
       }
-      if(path==='/api/design/step')return json(step(body.state,body.action_id,fixtures,banks,false));
+      if(path==='/api/design/step')return json(step(restore(body.state,fixtures,banks),body.action_id,fixtures,banks,false));
+      if(path==='/api/design/rewind')return json(restore(body.state,fixtures,banks,false,undefined,true));
       if(path==='/api/evidence')return json(fixtures.evidence.nominal);
       if(path==='/api/evidence/reset'){
         const state=fixtures.evidence[body.scenario||'weak_confounding'];if(!state)throw Error('Unknown evaluator scenario.');return json(state);
       }
-      if(path==='/api/evidence/step')return json(step(body.state,body.action_id,fixtures,banks,true,body.scenario||'weak_confounding'));
+      if(path==='/api/evidence/step'){
+        const scenario=body.scenario||'weak_confounding';
+        return json(step(restore(body.state,fixtures,banks,true,scenario),body.action_id,fixtures,banks,true,scenario));
+      }
       if(path==='/api/counterfactual')return json(counterfactual(body));
       if(path==='/api/benchmarks')return json(fixtures.benchmarks);
       if(path==='/api/report'){
+        if(body.design){
+          const config=body.reproducibility?.nominal_design;
+          if(config && ((config.seed??42)!==42 || (config.initial_budget??12)!==12 ||
+             (config.scenario??body.design.scenario)!==body.design.scenario))throw Error('Recorded experiment settings differ.');
+          restore(body.design,fixtures,banks);
+        }
+        if(body.evidence_design){
+          const config=body.reproducibility?.validity_design;
+          if(config && ((config.seed??42)!==42 || (config.contamination_prior??.05)!==.05 ||
+             (config.decision_weight??.5)!==.5))throw Error('Recorded challenge settings differ.');
+          restore(body.evidence_design,fixtures,banks,true,config?.environment||'weak_confounding');
+        }
         if(body.run!=null)return json({detail:'Analysis-run files require the local Python application. Public replay reports contain recorded examples only.'},422);
         const entry=Object.values(fixtures.examples).find(e=>canonical(e.data)===canonical(body.data)&&canonical(e.question)===canonical(body.question));
         const report={...body,format:'causalos-public-replay-evidence-v1',created_utc:new Date().toISOString(),software:{causalos:fixtures.version,mode:'public reproducible replay'},public_replay_limits:localOnly,analysis:entry?clone(entry.analysis):null,analysis_origin:entry?'precomputed bundled example':'no matching recorded analysis',reproducibility:{...body.reproducibility,public_fixture_source:fixtures.reproducibility,seed:42}};

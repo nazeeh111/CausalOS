@@ -51,6 +51,29 @@ vm.runInNewContext(fs.readFileSync(path.join(directory,'demo-api.js'),'utf8'),{w
     const changedData=structuredClone(e.data);changedData[0][Object.keys(changedData[0])[0]]=99999;
     if((await post('analyze',{data:changedData,question:e.question})).response.status!==422)throw Error('Changed data accepted '+name);
   }
+  const begin=(await post('design/reset',{seed:42})).value;
+  const change=async(state,action_id)=>(await post('design/step',{state,action_id,seed:42})).value;
+  const first=await change(begin,'a-low');
+  const next=await change(first,'b-probe');
+  const restored=(await post('design/rewind',{state:next,seed:42})).value;
+  if(JSON.stringify(restored)!==JSON.stringify(first)||JSON.stringify(await change(restored,'b-probe'))!==JSON.stringify(next))throw Error('Rewind did not preserve prefix or repeated observations.');
+  if(Math.abs(next.query_probability-first.query_probability)>1e-12)throw Error('Nuisance probe changed the query.');
+  const reviewed=await change(restored,'y-probe');
+  if(reviewed.spent!==4.2 || reviewed.budget_remaining!==7.8)throw Error('Branch budget differs.');
+  for(const row of reviewed.prior_sensitivity){
+    const q=reviewed.query_probability;
+    const odds=q/(1-q)*row.prior/(1-row.prior);
+    if(Math.abs(row.posterior-odds/(1+odds))>1e-12)throw Error('Prior sensitivity differs from posterior odds.');
+  }
+  for(const edit of [s=>s.history[0].observation+=1, s=>s.spent=0, s=>s.budget_remaining=12, s=>s.posterior=[1,0,0,0], s=>s.claim='edited']){
+    const state=structuredClone(first);
+    edit(state);
+    if((await post('design/step',{state,action_id:'measurement'})).response.status!==422 ||
+       (await post('design/rewind',{state})).response.status!==422 ||
+       (await post('report?format=json',{design:state})).response.status!==422)throw Error('A changed history was accepted.');
+  }
+  if((await post('report?format=json',{design:reviewed})).response.status!==200)throw Error('Restored path report was rejected.');
+  console.log('Replayed exact prefix, fixed-observation prior sensitivity, alternate costs and 15 edited-state refusals.');
   const exported=await window.fetch('/api/report',{body:JSON.stringify({question:{note:'<script>alert(1)</script>'}})});
   const report=await exported.text();
   if(report.includes('<script>')||!report.includes('&lt;script&gt;'))throw Error('Report escape failed.');

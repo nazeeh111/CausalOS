@@ -511,6 +511,45 @@ summary { cursor:pointer; color:var(--blue); font-size:12px; padding:8px 0; }
 .effect-chart-scroll .effect-plot{min-width:700px;margin:0}
 .effect-chart-scroll .chart-axis{font-size:12px}
 
+.prior-panel .panel-top { flex-wrap:wrap; }
+.prior-layout {
+  display:grid;
+  grid-template-columns:minmax(0,1fr) minmax(275px,1.1fr);
+  gap:clamp(22px,4vw,60px);
+  padding:0 24px 24px;
+  font-size:13px;
+  line-height:1.6;
+}
+.prior-layout p + p { margin:10px 0 0; color:var(--muted); }
+#prior-summary { margin:0; font-size:15px; font-weight:600; color:var(--ink); }
+#rewind-cost { color:var(--blue); }
+.prior-label { display:flex; justify-content:space-between; color:var(--muted); font-size:12px; }
+.prior-row {
+  display:grid;
+  grid-template-columns:6ch 1fr 9ch;
+  gap:12px;
+  min-height:40px;
+  font:13px var(--mono);
+  align-items:center;
+}
+.prior-row strong { text-align:right; color:var(--blue); }
+.prior-track { position:relative; display:block; background:#e8eae1; height:9px; }
+.prior-track i { display:block; background:var(--blue); height:100%; }
+.prior-track b { position:absolute; width:2px; background:#151b25; inset-block:-3px; box-shadow:0 0 0 1px white; }
+#prior-rows small { color:var(--muted); display:block; font-size:12px; }
+.path-details { margin:0 24px 18px; border-top:1px solid var(--line); }
+.path-details summary { cursor:pointer; color:var(--blue); font-weight:600; line-height:1.5; padding:13px 0; font-size:13px; }
+.path-details code { display:block; white-space:pre-wrap; overflow-wrap:anywhere; background:var(--paper); padding:14px; font:12px/1.7 var(--mono); }
+#rewind-design { border-color:#67756d; }
+@media(max-width:760px) {
+  .prior-layout { grid-template-columns:minmax(0,1fr); padding:0 16px 16px; }
+  .path-details { margin:0 16px 10px; }
+  #rewind-design { width:100%; }
+}
+@media(prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation:none!important; transition:none!important; scroll-behavior:auto!important; }
+}
+
 /* Analysis-run persistence requires the local Python runtime. */
 .analysis-record{display:none}
 

@@ -8,13 +8,14 @@ quadrature error. This is a small-model research testbed, not general discovery.
 from __future__ import annotations
 
 from copy import deepcopy
+from decimal import Decimal
 from functools import lru_cache
 import math
 from typing import Any
 
 import numpy as np
 from numpy.polynomial.hermite import hermgauss
-from scipy.special import logsumexp
+from scipy.special import softmax
 
 POLICIES = ("random", "uncertainty", "information_gain", "query_eig", "decision_value", "causalos", "no_cost", "no_decision")
 # Optimized on training seeds and chosen on disjoint validation seeds by benchmark.py.
@@ -41,16 +42,47 @@ def _quadrature(order: int) -> tuple[np.ndarray, np.ndarray]:
     return np.sqrt(2) * x, w / np.sqrt(np.pi)
 
 
+def _posterior(p: np.ndarray, mu: np.ndarray, sd: np.ndarray, observation) -> np.ndarray:
+    """Normalize one observation or a batch across the final hypothesis axis.
+
+    Shift the squared residuals before adding log-priors. This preserves
+    unequal prior odds even when two hypotheses share a huge negative score.
+    An excluded hypothesis cannot become possible by rounding its weight up.
+    """
+    with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
+        scores = -0.5 * np.square((np.asarray(observation)[..., None] - mu) / sd)
+        scores = np.where(p > 0, scores, -np.inf)
+        scores -= scores.max(axis=-1, keepdims=True)
+        result = softmax(scores + np.log(p) - np.log(sd), axis=-1)
+    if not np.isfinite(result).all():
+        raise ValueError("Predictive likelihoods exceed the numerical range.")
+    return result
+
+
 def posterior_update(prior: list[float] | np.ndarray, means: list[float] | np.ndarray,
                      scales: list[float] | np.ndarray, observation: float) -> list[float]:
-    """Bayes' rule in log space; supports tiny likelihoods without underflow."""
+    """Bayes' rule for a finite four-hypothesis family."""
     p, mu, sd = np.asarray(prior, float), np.asarray(means, float), np.asarray(scales, float)
-    if p.shape != mu.shape or p.shape != sd.shape or p.size != 4:
-        raise ValueError("Exactly four matching hypothesis weights, means and scales are required.")
-    if not np.isfinite(np.r_[p, mu, sd, observation]).all() or np.any(p < 0) or np.any(sd <= 0) or p.sum() <= 0:
+    if p.shape != (4,) or p.shape != mu.shape or p.shape != sd.shape or np.ndim(observation) != 0:
+        raise ValueError("Four matching hypothesis weights, means, scales and one observation required.")
+    if not np.isfinite(np.r_[p, mu, sd, observation]).all() or np.any(p < 0) or np.any(sd <= 0) or not p.any():
         raise ValueError("Predictive parameters and observation must be finite and valid.")
-    logp = np.log(np.maximum(p / p.sum(), 1e-300)) - np.log(sd) - .5 * ((observation - mu) / sd) ** 2
-    return np.exp(logp - logsumexp(logp)).tolist()
+    return _posterior(p, mu, sd, observation).tolist()
+
+
+def prior_sensitivity(posterior):
+    """Reweight the equal-prior result for a fixed sequence of observations.
+
+    Keep the conditional B–Z orientation prior at one half within each
+    direction. No alternate policy or fresh simulated data are implied.
+    """
+    forward = sum(posterior[:2])
+    reverse = sum(posterior[2:])
+    rows = []
+    for prior in (0.1, 0.5, 0.9):
+        mass = prior * forward
+        rows.append({"prior": prior, "posterior": mass / (mass + (1 - prior) * reverse)})
+    return rows
 
 
 def _utilities(p: np.ndarray, action: dict, order: int = 21) -> dict[str, float]:
@@ -58,8 +90,7 @@ def _utilities(p: np.ndarray, action: dict, order: int = 21) -> dict[str, float]
     nodes, weights = _quadrature(order)
     observations = (mu[:, None] + sd[:, None] * nodes[None, :]).ravel()
     predictive_weights = (p[:, None] * weights[None, :]).ravel()
-    logits = np.log(np.maximum(p, 1e-300))[None, :] - np.log(sd)[None, :] - .5 * ((observations[:, None] - mu[None, :]) / sd[None, :]) ** 2
-    post = np.exp(logits - logsumexp(logits, axis=1, keepdims=True))
+    post = _posterior(p, mu, sd, observations)
     h = -np.sum(post * np.log(np.maximum(post, 1e-300)), axis=1)
     query = np.column_stack((post[:, :2].sum(1), post[:, 2:].sum(1)))
     hq = -np.sum(query * np.log(np.maximum(query, 1e-300)), axis=1)
@@ -109,6 +140,7 @@ def _decorate(state: dict) -> dict:
     p, rho = np.asarray(state["posterior"]), state["rho"]
     forward = float(p[:2].sum())
     state["query_probability"] = forward
+    state["prior_sensitivity"] = prior_sensitivity(state["posterior"])
     state["effect_mean"] = forward * rho
     state["effect_interval"] = [0. if 1 - forward >= .025 else rho, rho if forward >= .025 else 0.]
     state["interval_type"] = "95% finite-model posterior credible set envelope; not a frequentist confidence interval"
@@ -157,13 +189,15 @@ def recommend(state: dict, budget: float | None = None, policy: str = "causalos"
     if policy not in POLICIES:
         raise ValueError(f"Unknown policy: {policy}")
     params = {**DEFAULT_PARAMETERS, **(parameters or {})}
+    if budget is not None and not math.isfinite(budget):
+        raise ValueError("Available budget must be finite and nonnegative.")
     available = min(state["budget_remaining"], budget) if budget is not None else state["budget_remaining"]
     if not math.isfinite(available) or available < 0:
         raise ValueError("Available budget must be finite and nonnegative.")
     ranked = []
     rng = np.random.default_rng(random_seed)
     for action in state["candidates"]:
-        if action["cost"] > available + 1e-9:
+        if action["cost"] > available:
             continue
         a = deepcopy(action)
         ig, qi, dg = (a[k] for k in ("expected_information_gain", "expected_query_information_gain", "expected_decision_gain"))
@@ -220,6 +254,15 @@ class Simulator:
         return -.8 if self.scenario == "misspecified" else state["hypotheses"][self.true_model]["effect"]
 
 
+def _charge(result: dict, cost: float) -> None:
+    """Action charges are in tenths. Do not spend beyond a fractional budget."""
+    spent = Decimal(str(result["spent"])) + Decimal(str(cost))
+    remaining = Decimal(str(result["budget_total"])) - spent
+    if remaining < 0:
+        raise ValueError("Experiment exceeds the remaining budget.")
+    result.update(spent=float(spent), budget_remaining=float(remaining))
+
+
 def update(state: dict, action_id: str, observation: float) -> dict:
     """Update beliefs from an externally supplied experimental sample mean."""
     _validate_state(state)
@@ -227,7 +270,7 @@ def update(state: dict, action_id: str, observation: float) -> dict:
     action = next((a for a in actions if a["id"] == action_id), None)
     if action is None:
         raise ValueError("Unknown action.")
-    if action["cost"] > state["budget_remaining"] + 1e-9:
+    if action["cost"] > state["budget_remaining"]:
         raise ValueError("Experiment exceeds the remaining budget.")
     result = deepcopy(state)
     prior = np.asarray(result["posterior"])
@@ -241,8 +284,7 @@ def update(state: dict, action_id: str, observation: float) -> dict:
     if conflict and "Predictive conflict: observation is inconsistent with every currently plausible candidate; causal claims withheld." not in result["warnings"]:
         result["warnings"].append("Predictive conflict: observation is inconsistent with every currently plausible candidate; causal claims withheld.")
     result["posterior"] = posterior_update(prior, mu, sd, observation)
-    result["spent"] += action["cost"]
-    result["budget_remaining"] = max(0., result["budget_total"] - result["spent"])
+    _charge(result, action["cost"])
     result = _decorate(result)
     result["history"].append({"round": len(result["history"]) + 1, "action_id": action_id, "label": action["label"],
                               "observation": observation, "readout": action["readout"], "posterior": result["posterior"].copy(),

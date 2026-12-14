@@ -41,7 +41,11 @@ def _main():
     example.add_argument("--out", type=Path, default=Path("artifacts/example"))
     replay = sub.add_parser("replay", help="Run the simulated sequential experiment")
     replay.add_argument("--seed", type=int, default=42)
-    replay.add_argument("--steps", type=int, default=5)
+    path = replay.add_mutually_exclusive_group()
+    path.add_argument("--steps", type=int, default=5, help="Maximum automatic steps (0 to 100, default 5)")
+    path.add_argument("--actions", nargs="+", metavar="ACTION",
+                      choices=("a-low", "a-high", "y-probe", "b-probe", "measurement"),
+                      help="Replay ordered actions: a-low, a-high, y-probe, b-probe or measurement")
     replay.add_argument("--out", type=Path)
     bench = sub.add_parser("benchmark", help="Execute train/validation/test policy evaluation")
     bench.add_argument("--out", type=Path, default=Path("artifacts/benchmark"))
@@ -88,7 +92,11 @@ def _main():
         return
     elif args.command == "replay":
         result = design.initial_state(seed=args.seed)
-        for _ in range(max(0, min(args.steps, 100))):
+        if not 0 <= args.steps <= 100:
+            raise ValueError("Use 0 to 100 automatic steps.")
+        for action_id in args.actions or []:
+            result = design.step(result, action_id, seed=args.seed)
+        for _ in range(0 if args.actions else args.steps):
             rankings = design.recommend(result).get("ranked", [])
             if not rankings:
                 break
