@@ -16,7 +16,7 @@ def compare(state: dict, observed: dict[str, float], target: str, value: float) 
     names = ['A', 'Y', 'B', 'Z']
     if target not in names or set(observed) != set(names):
         raise ValueError('Provide observed A,Y,B,Z and a target among those variables.')
-    if not all(isinstance(v, (float, int)) and math.isfinite(v) for v in [*observed.values(), value]):
+    if not all(type(v) in (float, int) and math.isfinite(v) for v in [*observed.values(), value]):
         raise ValueError('Observed values and intervention must be finite numbers.')
     rho = state['rho']
     predictions = []
@@ -30,10 +30,14 @@ def compare(state: dict, observed: dict[str, float], target: str, value: float) 
         predictions.append({'hypothesis': model['id'], 'label': model['label'],
                             'probability': state['posterior'][i], 'predicted': result,
                             'change_in_Y': result['Y'] - observed['Y']})
+    mean = sum(p['probability'] * p['predicted']['Y'] for p in predictions)
+    if not math.isfinite(mean) or any(not math.isfinite(v) for p in predictions
+                                     for v in [*p['predicted'].values(), p['change_in_Y']]):
+        raise ValueError('Counterfactual exceeds the numerical range.')
     return {'evidence_status': 'structural-model-conditional counterfactual',
             'observed': observed, 'intervention': {'target': target, 'value': value},
             'models': predictions,
-            'posterior_mean_Y': sum(p['probability'] * p['predicted']['Y'] for p in predictions),
+            'posterior_mean_Y': mean,
             'limitations': [
                 'Hypothetical unit within the stated linear Gaussian SCMs. No real participant outcome is predicted.',
                 'Each model infers exogenous noise from all four observed variables, then holds that noise fixed.',

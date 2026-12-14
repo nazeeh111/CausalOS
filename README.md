@@ -38,6 +38,19 @@ causalos serve
 
 Open [localhost:8000](http://127.0.0.1:8000). On Windows activate with `.venv\Scripts\activate`. The server binds to your own computer by default. Uploads are processed in memory; this release has no hosted data service or accounts.
 
+## Branch a simulation
+
+In the **Experiment lab**, select **Intervene on A** and run the probe. With the recorded seed 42 its simulated observation changes the equal-prior probability of A → Y from 50% to 37.3%. Run the **Nuisance-graph probe**. It spends 0.8 units but leaves that probability unchanged because B–Z is independent of the query.
+
+Choose **Rewind one experiment**, then **Reverse-direction probe**. The earlier A observation stays fixed. The two possible paths now cost 2.8 or 4.2 units respectively. Reproduce either path without a browser.
+
+```sh
+causalos replay --seed 42 --actions a-low b-probe --out nuisance.json
+causalos replay --seed 42 --actions a-low y-probe --out reverse.json
+```
+
+Read `history`, `spent` and `prior_sensitivity`. The latter compares three starting probabilities for A → Y on exactly the same observations. It keeps the B–Z direction prior fixed. The experiment policy and claim continue to use the 50% prior. This calculation does not refit a real dataset or simulate an alternative policy. [See the derivation and replay checks](docs/foundations.md#checking-the-same-observations-under-different-priors).
+
 ## A complete evidence workflow
 
 1. Select a reproducible synthetic or real example, or import a CSV. Inspect missingness, duplicates, distributions, correlations and SQL cohorts.
@@ -55,8 +68,7 @@ Open [localhost:8000](http://127.0.0.1:8000). On Windows activate with `.venv\Sc
 
 `causalos analyze` now returns a versioned analysis-run bundle. One immutable
 record contains the question, assumptions, requested or default seed, input digest,
-numerical source/runtime identity, estimates and any refusal. The original causal
-engine and scientific limitations are unchanged. Raw rows are omitted by default:
+numerical source/runtime identity, estimates and any refusal. The observational estimation engine and its scientific limits are unchanged. Raw rows are omitted by default:
 
 ```sh
 causalos analyze data.csv --question question.json --out run.json --report evidence.html
@@ -171,6 +183,10 @@ Read the [technical research report](docs/research.md), [analysis methods](docs/
 - Simulation can evaluate a policy against known truth. It cannot establish that the same intervention works in people, institutions or other real systems.
 - The current analysis engine supports complete numeric inputs and a binary 0/1 treatment. Individual counterfactuals for uploaded data, arbitrary latent-variable identification and production multi-user hosting are outside this release.
 - In an intentionally false-assumption stress test, an omitted common cause defeated the observational gate in 12/12 cases. Software cannot verify untestable scientific assumptions. The historical NSW case has 445 actual observations; IHDP validation uses one outcome replication and dependent row splits, so broad calibration is not established.
+
+An exported counterfactual must match the current four-model experiment. After changing a measurement or rewinding, choose **Compare model predictions** again. For API use, pass the same seed to `/api/counterfactual` and the simulation when it differs from 42. Reports independently recompute each model prediction, weight and posterior mean before export. Eight-model validity studies have a separate environment and cannot supply the nominal comparison.
+
+For extreme numerical controls, the Python helper switches to exact rational differences of the input floating-point Gaussian residual scores when the closest supported model is more than 32 standard deviations away. It then applies the prior and scale terms and normalizes in floating point. An observation with no finite supported score raises a numerical-range error. The public recorded adapter refuses those far-tail inputs. This numerical switch makes no scientific claim about observations outside the supplied simulations.
 
 The separately labeled structural-model counterfactual tool holds inferred disturbances fixed inside each supplied demo SCM. Competing models can disagree; this does not identify a real person's counterfactual outcome.
 

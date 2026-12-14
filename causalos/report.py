@@ -32,6 +32,17 @@ def clean(value: Any) -> Any:
     return value
 
 
+def same_record(expected, submitted):
+    # Browsers serialize 12.0 as 12. A boolean is not a budget or probability.
+    if isinstance(expected, dict):
+        return (isinstance(submitted, dict) and expected.keys() == submitted.keys()
+                and all(same_record(v, submitted[k]) for k, v in expected.items()))
+    if isinstance(expected, list):
+        return (isinstance(submitted, list) and len(expected) == len(submitted)
+                and all(same_record(a, b) for a, b in zip(expected, submitted)))
+    return isinstance(expected, bool) == isinstance(submitted, bool) and expected == submitted
+
+
 def fingerprint(data: pd.DataFrame) -> str:
     return hashlib.sha256(data.to_csv(index=False, float_format="%.17g").encode()).hexdigest()
 
@@ -41,6 +52,18 @@ def build_report(data: pd.DataFrame | None = None, question: dict | None = None,
                  profile: dict | None = None, metadata: dict | None = None,
                  counterfactual: dict | None = None, evidence_design: dict | None = None,
                  reproducibility: dict | None = None, *, run=None, run_verification="unverified_saved_result") -> dict:
+    if counterfactual is not None:
+        from .counterfactual import compare
+        if design is None:
+            raise ValueError("A counterfactual needs its nominal experiment.")
+        intervention = counterfactual.get("intervention")
+        observed = counterfactual.get("observed")
+        if not isinstance(intervention, dict) or not isinstance(observed, dict):
+            raise ValueError("Provide the observed unit and intervention for the comparison.")
+        replayed = compare(design, observed, intervention.get("target"), intervention.get("value"))
+        if not same_record(replayed, counterfactual):
+            raise ValueError("Counterfactual differs from this experiment. Compare model predictions again.")
+        counterfactual = replayed
     run_record = None
     if analysis is not None:
         raise ValueError("Independent analysis cannot be bound to this report; supply its analysis run")

@@ -51,6 +51,56 @@ vm.runInNewContext(fs.readFileSync(path.join(directory,'demo-api.js'),'utf8'),{w
     const changedData=structuredClone(e.data);changedData[0][Object.keys(changedData[0])[0]]=99999;
     if((await post('analyze',{data:changedData,question:e.question})).response.status!==422)throw Error('Changed data accepted '+name);
   }
+  const begin=(await post('design/reset',{seed:42})).value;
+  const change=async(state,action_id)=>(await post('design/step',{state,action_id,seed:42})).value;
+  const first=await change(begin,'a-low');
+  const next=await change(first,'b-probe');
+  const restored=(await post('design/rewind',{state:next,seed:42})).value;
+  if(JSON.stringify(restored)!==JSON.stringify(first)||JSON.stringify(await change(restored,'b-probe'))!==JSON.stringify(next))throw Error('Rewind did not preserve prefix or repeated observations.');
+  if(Math.abs(next.query_probability-first.query_probability)>1e-12)throw Error('Nuisance probe changed the query.');
+  const reviewed=await change(restored,'y-probe');
+  if(reviewed.spent!==4.2 || reviewed.budget_remaining!==7.8)throw Error('Branch budget differs.');
+  for(const row of reviewed.prior_sensitivity){
+    const q=reviewed.query_probability;
+    const odds=q/(1-q)*row.prior/(1-row.prior);
+    if(Math.abs(row.posterior-odds/(1+odds))>1e-12)throw Error('Prior sensitivity differs from posterior odds.');
+  }
+  for(const edit of [s=>s.history[0].observation+=1, s=>s.spent=0, s=>s.budget_remaining=12, s=>s.posterior=[1,0,0,0], s=>s.claim='edited']){
+    const state=structuredClone(first);
+    edit(state);
+    if((await post('design/step',{state,action_id:'measurement'})).response.status!==422 ||
+       (await post('design/rewind',{state})).response.status!==422 ||
+       (await post('report?format=json',{design:state})).response.status!==422)throw Error('A changed history was accepted.');
+  }
+  if((await post('report?format=json',{design:reviewed})).response.status!==200)throw Error('Restored path report was rejected.');
+  console.log('Replayed exact prefix, fixed-observation prior sensitivity, alternate costs and 15 edited-state refusals.');
+  const changedPath=await change(first,'a-high');
+  const args={observed:{A:.4,Y:-.2,B:0,Z:0},target:'A',value:1};
+  const compare=async state=>(await post('counterfactual',{state,...args})).value;
+  const old=await compare(begin),fresh=await compare(changedPath);
+  if(!(Math.abs(old.posterior_mean_Y-fresh.posterior_mean_Y)>.1))throw Error('Expected distinct counterfactuals.');
+  const altered=structuredClone(fresh);
+  altered.models[0].predicted.Y+=1;
+  const response=body=>window.fetch('/api/report',{body:JSON.stringify(body)});
+  for(const counterfactual of [old,altered,{}, {...fresh,posterior_mean_Y:true}]){
+    const body={design:changedPath,counterfactual};
+    if((await response(body)).status!==422||(await post('report?format=json',body)).response.status!==422)throw Error('Stale comparison was accepted.');
+  }
+  if((await response({counterfactual:fresh})).status!==422)throw Error('Orphaned comparison was accepted.');
+  const correct=await post('report?format=json',{design:changedPath,counterfactual:fresh});
+  if(correct.response.status!==200||JSON.stringify(correct.value.counterfactual)!==JSON.stringify(fresh))throw Error('Current counterfactual was lost.');
+  if((await post('counterfactual',{state:{...changedPath,posterior:begin.posterior},...args})).response.status!==422)throw Error('Changed probabilities were used.');
+  for(const scenario of ['nominal','weak_confounding','unseen_negative']){
+    const initial=(await post('evidence/reset',{scenario})).value;
+    const challenge=(await post('evidence/step',{scenario,state:initial,action_id:'a-low'})).value;
+    const exportChallenge=(evidence_design,environment)=>response({evidence_design,reproducibility:{validity_design:{environment}}});
+    if((await exportChallenge(challenge,scenario)).status!==200)throw Error('Challenge rejected: '+scenario);
+    if((await exportChallenge(first,scenario)).status!==422||(await response({design:challenge})).status!==422)throw Error('Crossed families.');
+    for(const invalid of [null, '', 'fork', 0]){
+      if((await exportChallenge(challenge,invalid)).status!==422||(await exportChallenge(first,invalid)).status!==422)throw Error('Invalid challenge environment accepted.');
+    }
+  }
+  console.log('Counterfactual, family agreement and all three challenge contexts verified.');
   const exported=await window.fetch('/api/report',{body:JSON.stringify({question:{note:'<script>alert(1)</script>'}})});
   const report=await exported.text();
   if(report.includes('<script>')||!report.includes('&lt;script&gt;'))throw Error('Report escape failed.');

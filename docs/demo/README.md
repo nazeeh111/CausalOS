@@ -9,7 +9,7 @@ This is the static GitHub Pages edition of CAUSALOS. The canonical application s
 - Exported reports include current model states, recorded analyses, assumptions, and the build’s source hashes and Python/scientific package versions. Reports escape user text.
 - Analysis-run save/open/replay controls belong to the local Python application and are hidden in this static edition. A public report includes a precomputed analysis only when its complete dataset and question match a bundled fixture; changed questions cannot reuse it. Imported local run files are refused.
 
-The adaptation is numerically equivalent within floating-point tolerance, not bit-for-bit identical. An acquisition ranking may differ when multiple expected gains are effectively zero. Seven cross-language sequence checks had maximum absolute posterior/effect/utility error `3.70e-16`; one acquisition tie was below `1e-24`. All claim and model-risk decisions matched.
+The adaptation is numerically equivalent within floating-point tolerance, not bit-for-bit identical. An acquisition ranking may differ when multiple expected gains are effectively zero. Seven cross-language sequence checks had maximum absolute posterior/effect/utility error `5.56e-16 or less. No acquisition tie changed the selected action in this build. All claim and model-risk decisions matched.
 
 Rebuild and verify with Python 3.11+ and Node 20+:
 
@@ -23,3 +23,9 @@ The build manifest records the Python and scientific package versions, all analy
 Browser smoke verification used the actual static replay: initial models loaded; intervention changed beliefs and budget; counterfactual predictions rendered; family challenge initialized and advanced; bundled regression/IPW/AIPW/DML results rendered; changing exchangeability cleared those results and blocked a new estimate.
 
 The current local candidate rebuild executes the six bundled analyses and deterministic observation banks using its recorded Python environment. It preserves all historical study outputs. The build is a software replay check, not a new held-out policy study or verification of real-world causal assumptions.
+
+### Reconsider a recorded experiment
+
+Use **Rewind one experiment** to restore the earlier observations and budget. Repeating a probe at the same position in the same history uses the same recorded sample. The starting-belief chart reweights that path for 10%, 50% and 90% prior probabilities of A → Y while leaving the B–Z prior fixed. The experiment policy and displayed claim still use the original 50%. The table does not simulate what a differently configured policy would have chosen.
+
+Continue, rewind and export check that the submitted state matches the recorded action sequence. This checks internal consistency. It cannot verify that an observation came from a real experiment or establish that a candidate family is complete.
